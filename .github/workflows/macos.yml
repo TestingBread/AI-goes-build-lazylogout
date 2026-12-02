@@ -1,0 +1,26 @@
+name: macOS build and tests
+
+on:
+  push:
+    branches: [main, macos-support]
+  pull_request:
+    branches: [main, macos-support]
+  workflow_dispatch:
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run macOS cleanup tests
+        working-directory: macOS
+        run: swift test
+
+      - name: Build macOS application bundle
+        working-directory: macOS
+        run: ./scripts/build-app.sh

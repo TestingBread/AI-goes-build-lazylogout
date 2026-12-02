@@ -2,6 +2,8 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Windows.Forms;
 
 namespace LazyLogout;
@@ -60,7 +62,7 @@ internal sealed class GuardContext : ApplicationContext
         if (shuttingDown == false)
         {
             var answer = MessageBox.Show(
-                "This will close Chrome/Edge and clear their browser cookies, which signs you out of most websites. Continue?",
+                "This will close Chrome/Edge and reset their local browser profiles. Saved passwords, cookies, signed-in sessions, history, autofill, site data, extensions and profile settings will be removed. Bookmarks are kept. Continue?",
                 "LazyLogout", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
             if (answer != DialogResult.Yes) return;
         }
@@ -68,11 +70,18 @@ internal sealed class GuardContext : ApplicationContext
         KillBrowser("chrome");
         KillBrowser("msedge");
         Thread.Sleep(700);
-        ClearCookies(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "User Data"));
-        ClearCookies(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Edge", "User Data"));
+        var chromeCleaned = ClearBrowserData(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "User Data"));
+        var edgeCleaned = ClearBrowserData(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Edge", "User Data"));
 
         if (!shuttingDown)
-            tray.ShowBalloonTip(2500, "LazyLogout", "Browser session cookies were cleared.", ToolTipIcon.Info);
+        {
+            var complete = chromeCleaned && edgeCleaned;
+            tray.ShowBalloonTip(
+                2500,
+                "LazyLogout",
+                complete ? "Browser profiles were reset; bookmarks were kept." : "Cleanup incomplete. Some browser data could not be removed.",
+                complete ? ToolTipIcon.Info : ToolTipIcon.Warning);
+        }
     }
 
     private static void KillBrowser(string name)
@@ -84,26 +93,155 @@ internal sealed class GuardContext : ApplicationContext
         Thread.Sleep(500);
         foreach (var p in Process.GetProcessesByName(name))
         {
-            try { p.Kill(true); } catch { }
+            try
+            {
+                if (!p.HasExited)
+                {
+                    p.Kill(true);
+                    p.WaitForExit(3000);
+                }
+            }
+            catch { }
         }
     }
 
-    private static void ClearCookies(string userData)
+    private static bool ClearBrowserData(string userData)
     {
-        if (!Directory.Exists(userData)) return;
-        foreach (var profile in Directory.GetDirectories(userData))
+        if (!Directory.Exists(userData)) return true;
+
+        try
         {
-            var network = Path.Combine(profile, "Network");
-            DeleteIfPresent(Path.Combine(network, "Cookies"));
-            DeleteIfPresent(Path.Combine(network, "Cookies-journal"));
-            DeleteIfPresent(Path.Combine(profile, "Cookies"));
-            DeleteIfPresent(Path.Combine(profile, "Cookies-journal"));
+            var profiles = Directory.GetDirectories(userData)
+                .Where(IsBrowserProfile)
+                .ToArray();
+            if (profiles.Length == 0) return false;
+
+            var profileNames = profiles
+                .Select(path => Path.GetFileName(path)!)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var success = true;
+
+            // Keep only bookmark files. Removing the rest resets credentials, cookies,
+            // account state, extensions, settings, history and site storage.
+            foreach (var profile in profiles)
+            {
+                foreach (var path in Directory.GetFileSystemEntries(profile))
+                {
+                    var name = Path.GetFileName(path);
+                    if ((name.Equals("Bookmarks", StringComparison.OrdinalIgnoreCase) ||
+                         name.Equals("Bookmarks.bak", StringComparison.OrdinalIgnoreCase)) &&
+                        File.Exists(path))
+                        continue;
+
+                    try
+                    {
+                        if (Directory.Exists(path)) Directory.Delete(path, true);
+                        else if (File.Exists(path)) File.Delete(path);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"LazyLogout could not remove {path}: {ex.Message}");
+                        success = false;
+                    }
+                }
+            }
+
+            // Remove browser-wide state and shared caches; Local State is rebuilt below.
+            foreach (var path in Directory.GetFileSystemEntries(userData))
+            {
+                var name = Path.GetFileName(path);
+                if (profileNames.Contains(name) || name.Equals("Local State", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    if (Directory.Exists(path)) Directory.Delete(path, true);
+                    else if (File.Exists(path)) File.Delete(path);
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"LazyLogout could not remove {path}: {ex.Message}");
+                    success = false;
+                }
+            }
+
+            if (!WriteSanitizedLocalState(
+                Path.Combine(userData, "Local State"),
+                profiles.Select(path => Path.GetFileName(path)!).ToArray()))
+                success = false;
+
+            return success;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"LazyLogout could not reset {userData}: {ex.Message}");
+            return false;
         }
     }
 
-    private static void DeleteIfPresent(string path)
+    private static bool WriteSanitizedLocalState(string path, string[] profileNames)
     {
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
+        try
+        {
+            string? previousLastUsed = null;
+            try
+            {
+                var oldState = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+                previousLastUsed = (oldState?["profile"] as JsonObject)?["last_used"]?.GetValue<string>();
+            }
+            catch { }
+
+            var userProfiles = profileNames
+                .Where(name => !name.Equals("Guest Profile", StringComparison.OrdinalIgnoreCase) &&
+                               !name.Equals("System Profile", StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var infoCache = new JsonObject();
+            foreach (var name in userProfiles)
+            {
+                infoCache[name] = new JsonObject
+                {
+                    ["name"] = name,
+                    ["user_name"] = "",
+                    ["avatar_icon"] = "chrome://theme/IDR_PROFILE_AVATAR_0",
+                    ["background_apps"] = false
+                };
+            }
+
+            var lastUsed = previousLastUsed != null && userProfiles.Contains(previousLastUsed)
+                ? previousLastUsed
+                : userProfiles.FirstOrDefault() ?? "Default";
+            var activeProfiles = new JsonArray(
+                userProfiles.Select(name => (JsonNode?)JsonValue.Create(name)).ToArray());
+            var safeState = new JsonObject
+            {
+                ["profile"] = new JsonObject
+                {
+                    ["info_cache"] = infoCache,
+                    ["last_used"] = lastUsed,
+                    ["last_active_profiles"] = activeProfiles
+                }
+            };
+
+            File.WriteAllText(path, safeState.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"LazyLogout could not rebuild Local State at {path}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static bool IsBrowserProfile(string path)
+    {
+        var name = Path.GetFileName(path);
+        if (name.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Guest Profile", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("System Profile", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return new[] { "Preferences", "Bookmarks", "Login Data", "History" }
+            .Any(marker => File.Exists(Path.Combine(path, marker)));
     }
 
     private void ToggleProtection()

@@ -1,0 +1,11 @@
+# Swift package build products
+macOS/.build/
+macOS/.swiftpm/
+macOS/dist/
+
+# .NET build products
+bin/
+obj/
+
+# macOS metadata
+.DS_Store

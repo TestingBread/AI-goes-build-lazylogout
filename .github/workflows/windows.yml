@@ -1,0 +1,26 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main, macos-support]
+  pull_request:
+    branches: [main, macos-support]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore LazyLogout.csproj
+
+      - name: Build Windows application
+        run: dotnet build LazyLogout.csproj --configuration Release --no-restore
